@@ -56,4 +56,3 @@ networks:
   uplink: {}
 volumes:
   data:
-
