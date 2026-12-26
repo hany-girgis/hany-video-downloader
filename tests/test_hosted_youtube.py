@@ -65,6 +65,7 @@ class Reply:
     "problem",
     [
         "none",
+        "embed_disabled",
         "redirect",
         "key",
         "truncated",
@@ -96,9 +97,12 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
         calls.append(url)
         if url == "https://www.youtube.com/oembed":
             resp = Reply(b'{"type":"video","title":"Mars"}', "application/json")
-            if problem == "private":
+            if problem in {"private", "embed_disabled"}:
                 resp.status_code = 401
             return resp
+        if url == URL:
+            data = public_watch_data() if problem == "embed_disabled" else {}
+            return Reply(watch_html(data), "text/html")
         if url == provider.BASE + "/api/Fetch/GetPlayback":
             assert kw["params"] == {"url": URL}
             v = VIDEO.copy()
@@ -177,10 +181,10 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
     def download():
         return engine.download(URL, tmp_path, lambda **x: updates.append(x), cancel)
 
-    if problem == "none":
+    if problem in {"none", "embed_disabled"}:
         assert download().name == "Mars.mp4"
         assert updates[-1]["quality"] == "1080p"
-        assert len(calls) == 4
+        assert len(calls) == (5 if problem == "embed_disabled" else 4)
     else:
         with pytest.raises(
             engine.Cancelled if problem == "cancel" else engine.DownloadError
@@ -190,6 +194,134 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
         if problem == "disabled":
             assert not calls
         if problem == "private":
-            assert len(calls) == 1
+            assert len(calls) == 2
         if problem in {"key", "wrong_id", "oversize", "redirect", "live", "no_audio"}:
             assert len(calls) == 2
+
+
+def public_watch_data():
+    return {
+        "currentVideoEndpoint": {"watchEndpoint": {"videoId": "lX5iVyfF3N0"}},
+        "contents": {
+            "twoColumnWatchNextResults": {
+                "results": {
+                    "results": {
+                        "contents": [
+                            {
+                                "videoPrimaryInfoRenderer": {
+                                    "title": {"runs": [{"text": "Mars"}]},
+                                    "viewCount": {
+                                        "videoViewCountRenderer": {
+                                            "originalViewCount": "4399"
+                                        }
+                                    },
+                                }
+                            },
+                            {
+                                "videoSecondaryInfoRenderer": {
+                                    "owner": {
+                                        "videoOwnerRenderer": {
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": {
+                                                    "browseId": "UC" + "a" * 22
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                }
+            }
+        },
+    }
+
+
+def watch_html(data):
+    player = {
+        "playabilityStatus": {
+            "status": "LOGIN_REQUIRED",
+            "reason": "Sign in to confirm you’re not a bot",
+        }
+    }
+    return (
+        "<script>var ytInitialData = " + json.dumps(data) + ";</script>"
+        "<script>var ytInitialPlayerResponse = " + json.dumps(player) + ";</script>"
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_id",
+        "missing_owner",
+        "missing_player",
+        "age_check",
+        "unavailable",
+        "malformed",
+        "badge",
+        "live",
+        "private",
+        "unlisted",
+        "age",
+        "drm",
+        "members",
+        "duplicate",
+        "oversize",
+        "403",
+    ],
+)
+def test_watch_verification_fails_closed(monkeypatch, tmp_path, problem):
+    monkeypatch.setenv("VIDEO_PROXY", "http://exit-only:3128")
+    data = public_watch_data()
+    rows = data["contents"]["twoColumnWatchNextResults"]["results"]["results"][
+        "contents"
+    ]
+    if problem == "wrong_id":
+        data["currentVideoEndpoint"]["watchEndpoint"]["videoId"] = "other"
+    if problem == "missing_owner":
+        rows.pop()
+    if problem == "badge":
+        rows[0]["videoPrimaryInfoRenderer"]["badges"] = [{"label": "Members only"}]
+    for name, flag in {
+        "live": "isLive",
+        "private": "isPrivate",
+        "unlisted": "isUnlisted",
+        "age": "isAgeRestricted",
+        "drm": "hasDrm",
+        "members": "isMembersOnly",
+    }.items():
+        if problem == name:
+            data[flag] = True
+    html = watch_html(data)
+    if problem == "missing_player":
+        html = html.split(b"<script>var ytInitialPlayerResponse")[0]
+    if problem == "age_check":
+        html = html.replace(b"Sign in to confirm", b"Confirm your age")
+    if problem == "unavailable":
+        html = html.replace(b"LOGIN_REQUIRED", b"UNPLAYABLE")
+    if problem == "malformed":
+        html = html.replace(b"ytInitialData = {", b"ytInitialData = !!!")
+    if problem == "duplicate":
+        html += html
+    if problem == "oversize":
+        html = b" " * (4 * 1024**2 + 1)
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        assert not kwargs["allow_redirects"]
+        assert session.proxies == {"https": "http://exit-only:3128"}
+        if url == "https://www.youtube.com/oembed":
+            reply = Reply(b"", "application/json")
+            reply.status_code = 403 if problem == "403" else 401
+            return reply
+        assert url == URL
+        return Reply(html, "text/html")
+
+    monkeypatch.setattr(provider.requests.Session, "get", get)
+    with pytest.raises(engine.DownloadError):
+        provider.fetch(URL, tmp_path, lambda **_: None, Event())
+    assert len(calls) == (1 if problem == "403" else 2)
+    assert not list(tmp_path.iterdir())
