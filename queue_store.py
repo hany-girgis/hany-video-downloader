@@ -3,6 +3,7 @@
 import json
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict, deque
@@ -17,6 +18,28 @@ ACTIVE = {"checking", "downloading", "merging", "cancelling"}
 PENDING = ACTIVE | {"queued"}
 TOTAL = 8 * 1024**3
 DISK_FLOOR = 4 * 1024**3
+
+
+def _occupied(folder):
+    # The filesystem already deducted these blocks from free space. Never
+    # credit sparse holes, symlinks or the same inode twice during a rename.
+    seen = set()
+    used = 0
+    for path in folder.rglob("*"):
+        try:
+            entry = path.lstat()
+        except OSError:
+            continue
+        key = (entry.st_dev, entry.st_ino)
+        if stat.S_ISREG(entry.st_mode) and key not in seen:
+            seen.add(key)
+            allocated = getattr(entry, "st_blocks", None)
+            used += (
+                min(entry.st_size, allocated * 512)
+                if allocated is not None
+                else entry.st_size
+            )
+    return min(used, engine.ONLINE_WORKSPACE)
 
 
 class Busy(Exception):
@@ -229,11 +252,13 @@ class Downloads:
             if self.online:
                 reserved = (1 + len(self.live)) * engine.ONLINE_WORKSPACE
                 stored = sum(j.get("size", 0) for j in self.jobs.values())
-                if (
-                    stored + reserved > TOTAL
-                    or shutil.disk_usage(self.folder).free < DISK_FLOOR + reserved
-                ):
+                if stored + reserved > TOTAL:
                     break
+                required = DISK_FLOOR + reserved
+                if shutil.disk_usage(self.folder).free < required:
+                    occupied = sum(_occupied(self.folder / key) for key in self.live)
+                    if shutil.disk_usage(self.folder).free < required - occupied:
+                        break
             event = threading.Event()
             job.update(state="checking")
             self.save(job)

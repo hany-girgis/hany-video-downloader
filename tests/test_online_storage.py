@@ -20,7 +20,13 @@ def test_online_reserves_space_for_two_merges_and_resumes(tmp_path, monkeypatch)
         disk.free += 1
         worker.pump()
         assert len(worker.live) == 1
-        disk.free += engine.ONLINE_WORKSPACE
+        active = tmp_path / next(iter(worker.live)) / "transfer"
+        active.mkdir(parents=True)
+        (active / "track.part").write_bytes(b"v" * 4096)
+        disk.free += engine.ONLINE_WORKSPACE - 4097
+        worker.pump()
+        assert len(worker.live) == 1
+        disk.free += 1
         worker.pump()
         assert len(worker.live) == 2
     finally:
