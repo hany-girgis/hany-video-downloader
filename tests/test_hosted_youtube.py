@@ -137,12 +137,16 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
         ]
         if problem == "cancel":
             cancel.set()
-        return Reply(
+        reply = Reply(
             b"x" * (18 if problem == "truncated" else 20),
             "text/html"
             if problem == "bad_mime"
             else ("audio/mp4" if url.endswith("audio") else "video/mp4"),
         )
+        assert kw["headers"]["Range"] == "bytes=0-19"
+        reply.status_code = 206
+        reply.headers["Content-Range"] = "bytes 0-19/20"
+        return reply
 
     def run(cmd, cwd, event, emit):
         if "--dump-single-json" in cmd:
@@ -341,3 +345,191 @@ def test_watch_verification_fails_closed(monkeypatch, tmp_path, problem):
         provider.fetch(URL, tmp_path, lambda **_: None, Event())
     assert len(calls) == (1 if problem == "403" else 2)
     assert not list(tmp_path.iterdir())
+
+
+class TrackReply(Reply):
+    def __init__(self, content, start=0, end=3, total=10, kind="video/mp4"):
+        super().__init__(content, kind)
+        self.status_code = 206
+        self.headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        self.closed = False
+
+    def __exit__(self, *args):
+        self.closed = True
+
+    def iter_content(self, *args, **kwargs):
+        for item in self.content:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+
+@pytest.fixture
+def track_request(monkeypatch):
+    monkeypatch.setenv("VIDEO_PROXY", "http://exit-only:3128")
+    monkeypatch.setattr(provider, "CHUNK_BYTES", 4)
+    calls = []
+    replies = []
+
+    def install(respond):
+        def get(session, url, **kwargs):
+            assert url == provider.BASE + "/api/Stream/Media/safe_video"
+            assert not kwargs["allow_redirects"]
+            assert session.trust_env is False
+            assert not session.cookies
+            assert session.proxies == {"https": "http://exit-only:3128"}
+            assert kwargs["headers"]["Accept-Encoding"] == "identity"
+            bounds = kwargs["headers"]["Range"].removeprefix("bytes=")
+            start, end = map(int, bounds.split("-"))
+            calls.append((start, end))
+            reply = respond(start, end, len(calls))
+            replies.append(reply)
+            return reply
+
+        monkeypatch.setattr(provider.requests.Session, "get", get)
+        return calls, replies
+
+    return install
+
+
+def read_track(cancel=None, kind="video/mp4", size=10):
+    return provider._track_chunks(
+        provider.BASE + "/api/Stream/Media/safe_video",
+        cancel if cancel is not None else Event(),
+        kind,
+        size,
+    )
+
+
+@pytest.mark.parametrize("kind", ["video/mp4", "audio/mp4"])
+def test_track_chunks_preserve_exact_bytes(track_request, kind):
+    source = b"0123456789"
+    calls, replies = track_request(
+        lambda start, end, _: TrackReply(
+            [source[start : start + 1], source[start + 1 : end + 1]],
+            start,
+            end,
+            kind=kind,
+        )
+    )
+    chunks = list(read_track(kind=kind))
+    assert chunks == [b"0123", b"4567", b"89"]
+    assert b"".join(chunks) == source
+    assert calls == [(0, 3), (4, 7), (8, 9)]
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize("failure", ["connect", "read", "short", "server"])
+def test_track_retries_failed_chunk_without_duplicate_bytes(track_request, failure):
+    source = b"0123456789"
+
+    def respond(start, end, attempt):
+        if attempt == 2:
+            if failure == "connect":
+                raise provider.requests.ConnectionError("connection dropped")
+            if failure == "read":
+                return TrackReply(
+                    [b"45", provider.requests.exceptions.ChunkedEncodingError("drop")],
+                    start,
+                    end,
+                )
+            if failure == "short":
+                return TrackReply([b"45"], start, end)
+            reply = TrackReply([b"error"], start, end)
+            reply.status_code = 503
+            return reply
+        return TrackReply([source[start : end + 1]], start, end)
+
+    calls, replies = track_request(respond)
+    assert list(read_track()) == [b"0123", b"4567", b"89"]
+    assert calls == [(0, 3), (4, 7), (4, 7), (8, 9)]
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize(
+    "content_range",
+    ["bytes 1-3/10", "bytes 0-2/10", "bytes 0-3/11", "bytes 0-3/*", "invalid"],
+)
+def test_track_rejects_mismatched_ranges_without_retry(track_request, content_range):
+    def respond(*_):
+        reply = TrackReply([b"0123"])
+        reply.headers["Content-Range"] = content_range
+        return reply
+
+    calls, replies = track_request(respond)
+    with pytest.raises(engine.DownloadError):
+        list(read_track())
+    assert calls == [(0, 3)]
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize("problem", ["ignored", "mime", "encoding", "missing_range"])
+def test_track_rejects_invalid_response_without_retry(track_request, problem):
+    def respond(*_):
+        reply = TrackReply([b"0123"])
+        if problem == "ignored":
+            reply.status_code = 200
+        elif problem == "mime":
+            reply.headers["Content-Type"] = "text/html"
+        elif problem == "encoding":
+            reply.headers["Content-Encoding"] = "gzip"
+        else:
+            del reply.headers["Content-Range"]
+        return reply
+
+    calls, replies = track_request(respond)
+    with pytest.raises(engine.DownloadError):
+        list(read_track())
+    assert calls == [(0, 3)]
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize("failure", ["short", "read", "connect", "server"])
+def test_track_permanent_failure_has_three_attempt_limit(track_request, failure):
+    def respond(start, end, _):
+        if failure == "connect":
+            raise provider.requests.ConnectionError("connection dropped")
+        items = [b"01"]
+        if failure == "read":
+            items.append(provider.requests.exceptions.ChunkedEncodingError("drop"))
+        reply = TrackReply(items, start, end)
+        if failure == "server":
+            reply.status_code = 503
+        return reply
+
+    calls, replies = track_request(respond)
+    chunks = read_track()
+    with pytest.raises(engine.DownloadError):
+        next(chunks)
+    assert calls == [(0, 3)] * 3
+    assert all(reply.closed for reply in replies)
+
+
+def test_track_cancel_between_chunks_stops_requests(track_request):
+    cancel = Event()
+    calls, replies = track_request(
+        lambda start, end, _: TrackReply([b"0123"], start, end)
+    )
+    chunks = read_track(cancel)
+    assert next(chunks) == b"0123"
+    cancel.set()
+    with pytest.raises(engine.Cancelled):
+        next(chunks)
+    assert calls == [(0, 3)]
+    assert all(reply.closed for reply in replies)
+
+
+def test_track_cancel_during_partial_read_never_yields_partial_chunk(track_request):
+    cancel = Event()
+
+    class CancelReply(TrackReply):
+        def iter_content(self, *args, **kwargs):
+            yield b"01"
+            cancel.set()
+            yield b"23"
+
+    calls, replies = track_request(lambda *_: CancelReply([]))
+    with pytest.raises(engine.Cancelled):
+        next(read_track(cancel))
+    assert calls == [(0, 3)]
+    assert all(reply.closed for reply in replies)
