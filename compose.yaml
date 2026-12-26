@@ -22,6 +22,7 @@ services:
     environment:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Provide the external origin}
       VIDEO_PROXY: http://exit-only:3128
+      YOUTUBE_PROVIDER: ${YOUTUBE_PROVIDER:-}
       HOME: /tmp
       OPENBLAS_NUM_THREADS: 1
       OMP_NUM_THREADS: 1

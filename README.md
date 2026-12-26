@@ -30,6 +30,10 @@ Closing the tab leaves the queue running. **Stop VideoDrop.cmd** stops active tr
 
 ## Hosted edition
 
+Optional YouTube recovery is off unless the operator sets `YOUTUBE_PROVIDER=argonfetch` in the server's Compose environment. If direct extraction encounters a bot verification request, VideoDrop checks YouTube oEmbed and can submit the canonical video URL to the [hosted ArgonFetch API](https://docs.argonfetch.dev/api). The provider receives the server request and video ID. Visitor cookies, logins and tracking parameters are never forwarded. Submit only public links you have permission to share. Unlisted links can behave like public links, so never submit confidential URLs. External service availability can change.
+
+One recovery runs at a time. It selects the highest compatible H.264 video and AAC audio streams, checks byte counts, combines them into MP4 without transcoding and checks the duration of both tracks. The normal online file size limit applies. This feature does not connect the server to any Windows installation.
+
 The online queue is shared across visitors, with separate histories and file access keyed by a secure, random first-party browser cookie. Keep the same browser and choose **Save** within one hour of completion. Online job records expire about a day after the file deadline. Clearing cookies loses access to the associated jobs.
 
 - Up to 100 links per batch and per browser per hour, with a 256 KiB request limit. The server admits up to 300 jobs per hour in total. Two workers serve the entire queue in arrival order.

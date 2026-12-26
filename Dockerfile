@@ -8,7 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && node --version && ffmpeg -version >/dev/null
 FROM runtime AS app
 RUN mkdir -p /data && chown 65532:65532 /data
-COPY app.py links.py engine.py catalog.py queue_store.py web.py guarded.py ./
+COPY app.py links.py engine.py hosted_youtube.py catalog.py queue_store.py web.py guarded.py ./
 COPY static/ static/
 USER 65532:65532
 CMD ["python","web.py"]

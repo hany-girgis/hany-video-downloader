@@ -19,6 +19,10 @@ class DownloadError(Exception):
     pass
 
 
+class VerificationRequired(DownloadError):
+    pass
+
+
 class Cancelled(DownloadError):
     pass
 
@@ -258,6 +262,25 @@ def _yt_error(lines):
     if "drm" in message:
         return DownloadError("DRM-protected videos are unsupported.")
     if (
+        "sign in to confirm" in message
+        and "not a bot" in message
+        and not any(
+            k in message
+            for k in (
+                "private",
+                "unlisted",
+                "age-restricted",
+                "confirm your age",
+                "members only",
+                "members-only",
+                "premium only",
+            )
+        )
+    ):
+        return VerificationRequired(
+            "YouTube requested verification on this network. Please try later."
+        )
+    if (
         "sign in" in message
         or "log in" in message
         or "login" in message
@@ -429,7 +452,82 @@ def _transfer(cwd, info, selected, update, cancel):
     return media
 
 
-def _verify(media, cwd, cancel, expect_audio):
+def _gap_threshold(track):
+    # A low or variable cadence can legitimately leave a long interval
+    # between adjacent frames. Allow two intervals at the slower reported rate.
+    threshold = 0.35
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        numerator, _, denominator = str(track.get(key, "")).partition("/")
+        if numerator.isdigit() and denominator.isdigit() and int(numerator) > 0:
+            threshold = max(threshold, 2.1 * int(denominator) / int(numerator))
+    return threshold
+
+
+def _decoded_length(media, cwd, cancel, stream, track):
+    # Read each track independently to EOF. A valid container can advertise
+    # full length even when its last fragment or audio packets are missing.
+    end = None
+    complete = False
+    gap = False
+    video = stream == "0:V:0"
+
+    def progress(line):
+        nonlocal end, complete, gap
+        if "Parsed_showinfo_" in line and "pts_time:" in line:
+            gap = True
+        if line.startswith("out_time_us=") and line[12:].isdigit():
+            end = int(line[12:]) / 1_000_000
+        if line == "progress=end":
+            complete = True
+
+    # Count actual audio samples instead of trusting the final timestamp.
+    # For video, log only frames following a gap, without filling in frames.
+    filters = (
+        [
+            "-filter_complex_threads",
+            "1",
+            "-filter_complex",
+            f"[0:V:0]split[full][scan];[scan]select='gt(t-prev_t,{_gap_threshold(track):.6f})',showinfo=checksum=0,nullsink",
+            "-map",
+            "[full]",
+            "-fps_mode",
+            "passthrough",
+        ]
+        if video
+        else ["-map", stream, "-af", "asetpts=N/SR/TB"]
+    )
+    command = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "info" if video else "error",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(media),
+        *filters,
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-f",
+        "null",
+        "-",
+    ]
+    if _run(command, cwd, cancel, progress) or not complete or not end or gap:
+        raise DownloadError(
+            "Could not verify the entire video and audio. Please try again."
+        )
+    return end
+
+
+def _verify(media, cwd, cancel, expect_audio, expected_duration=None):
     lines = []
     command = [
         "ffprobe",
@@ -438,7 +536,7 @@ def _verify(media, cwd, cancel, expect_audio):
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height:stream_disposition=attached_pic:format=duration",
+        "stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic:format=duration",
         "-of",
         "json",
         str(media),
@@ -459,6 +557,29 @@ def _verify(media, cwd, cancel, expect_audio):
         ):
             raise DownloadError("The downloaded file does not contain audio.")
         quality = _quality(video.get("width"), video.get("height"))
+        tracks = [(video, "0:V:0")]
+        audio = next(
+            (s for s in info["streams"] if s.get("codec_type") == "audio"), None
+        )
+        if audio:
+            tracks.append((audio, "0:a:0"))
+        lengths = []
+        for track, selector in tracks:
+            length = _decoded_length(media, cwd, cancel, selector, track)
+            lengths.append(length)
+            # Public metadata often rounds to whole seconds. Individual streams
+            # and decoded timelines allow a tighter check for lost samples.
+            declared = float(track.get("duration", length))
+            if (
+                not math.isfinite(declared)
+                or abs(declared - length) > 0.25
+                or abs(length - duration) > 0.35
+                or (expected_duration and abs(length - float(expected_duration)) > 1.05)
+                or abs(length - lengths[0]) > 0.35
+            ):
+                raise DownloadError(
+                    "The video or audio was incomplete. Please try again later."
+                )
     except (TypeError, ValueError, KeyError, StopIteration):
         raise DownloadError(
             "The downloaded file could not be verified as a playable video."
@@ -496,7 +617,22 @@ def download(url: str, directory: Path, update, cancel: Event) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".videodrop-", dir=directory) as temp:
             cwd = Path(temp).resolve()
-            info, selected = _inspect(url, cwd, cancel)
+            try:
+                info, selected = _inspect(url, cwd, cancel)
+            except VerificationRequired:
+                if not (
+                    os.getenv("VIDEO_PROXY")
+                    and os.getenv("YOUTUBE_PROVIDER") == "argonfetch"
+                    and re.fullmatch(
+                        r"https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}", url
+                    )
+                ):
+                    raise
+                import hosted_youtube
+
+                media, title, duration = hosted_youtube.fetch(url, cwd, update, cancel)
+                update(quality=_verify(media, cwd, cancel, True, duration))
+                return _publish(media, directory, title, cancel)
             title = str(info.get("title") or "Video")
             update(
                 state="downloading",
@@ -508,7 +644,9 @@ def download(url: str, directory: Path, update, cancel: Event) -> Path:
             expect_audio = any(
                 item.get("acodec") not in (None, "none") for item in selected
             )
-            update(quality=_verify(media, cwd, cancel, expect_audio))
+            update(
+                quality=_verify(media, cwd, cancel, expect_audio, info.get("duration"))
+            )
             return _publish(media, directory, title, cancel)
     except OSError:
         raise DownloadError(

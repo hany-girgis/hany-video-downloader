@@ -35,6 +35,9 @@ def fake_download(monkeypatch, *, metadata=None, streams=("video", "audio")):
             media = cwd / "media.mkv"
             media.write_bytes(b"completed video")
             consume("VD_FILE:" + json.dumps(str(media)))
+        elif command[0] == "ffmpeg":
+            consume("out_time_us=1000000")
+            consume("progress=end")
         else:
             consume(
                 json.dumps(
