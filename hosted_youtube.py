@@ -15,6 +15,12 @@ UNAVAILABLE = "Could not retrieve this public YouTube video. Please try again la
 SLOTS = BoundedSemaphore(1)
 
 
+class _HTTPStatus(engine.DownloadError):
+    def __init__(self, status):
+        super().__init__(UNAVAILABLE)
+        self.status = status
+
+
 def _read(endpoint, cancel, kind, params=None):
     engine._check_cancel(cancel)
     with requests.Session() as session:
@@ -25,15 +31,16 @@ def _read(endpoint, cancel, kind, params=None):
             params=params,
             stream=True,
             allow_redirects=False,
-            headers={"Accept-Encoding": "identity"},
+            headers={"Accept-Encoding": "identity", "Accept-Language": "en-US"},
             timeout=(6, 25),
         ) as res:
             content = (
                 res.headers.get("Content-Type", "").partition(";")[0].strip().lower()
             )
+            if res.status_code != 200:
+                raise _HTTPStatus(res.status_code)
             if (
-                res.status_code != 200
-                or content != kind
+                content != kind
                 or res.headers.get("Content-Encoding", "identity") != "identity"
             ):
                 raise engine.DownloadError(UNAVAILABLE)
@@ -55,6 +62,128 @@ def _metadata(endpoint, url, cancel):
     ):
         raise engine.DownloadError(UNAVAILABLE)
     return info
+
+
+def _watch_metadata(url, cancel):
+    """An oEmbed 401 alone cannot distinguish a private video from disabled embeds."""
+    match = re.fullmatch(r"https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})", url)
+    if not match:
+        raise engine.DownloadError(UNAVAILABLE)
+    body = bytearray()
+    for block in _read(url, cancel, "text/html"):
+        body.extend(block)
+        if len(body) > 4 * 1024**2:
+            raise engine.DownloadError(UNAVAILABLE)
+    html = body.decode("utf-8", errors="strict")
+
+    def initial(name):
+        matches = list(
+            re.finditer(r"<script\b[^>]*>\s*var\s+" + name + r"\s*=\s*", html)
+        )
+        if len(matches) != 1:
+            raise engine.DownloadError(UNAVAILABLE)
+        value, end = json.JSONDecoder().raw_decode(html, matches[0].end())
+        if not isinstance(value, dict) or not html[end:].lstrip().startswith(";"):
+            raise engine.DownloadError(UNAVAILABLE)
+        return value
+
+    data = initial("ytInitialData")
+    player = initial("ytInitialPlayerResponse")
+    forbidden = {
+        "isPrivate",
+        "isUnlisted",
+        "isAgeRestricted",
+        "hasDrm",
+        "isLive",
+        "isLiveNow",
+        "isLiveContent",
+        "isUpcoming",
+        "isMembersOnly",
+        "isFamilySafe",
+    }
+
+    def verified_only(badges):
+        items = badges if isinstance(badges, list) else [badges]
+        return all(
+            isinstance(badge, dict)
+            and badge.get("metadataBadgeRenderer", {}).get("style")
+            in {"BADGE_STYLE_TYPE_VERIFIED", "BADGE_STYLE_TYPE_VERIFIED_ARTIST"}
+            for badge in items
+        )
+
+    def restricted(value, channel=None):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in forbidden and (
+                    item if key != "isFamilySafe" else item is False
+                ):
+                    return True
+                if (
+                    key in {"badge", "badges"}
+                    and item
+                    and (value is not channel or not verified_only(item))
+                ):
+                    return True
+                if (
+                    key in {"liveBroadcastDetails", "drmFamilies", "licenseInfos"}
+                    and item
+                ):
+                    return True
+                if restricted(item, channel):
+                    return True
+        elif isinstance(value, list):
+            return any(restricted(item, channel) for item in value)
+        return False
+
+    if restricted(
+        {key: value for key, value in data.items() if key != "contents"}
+    ) or restricted(player):
+        raise engine.DownloadError(UNAVAILABLE)
+    status = player["playabilityStatus"]
+    if status.get("status") != "OK":
+        reason = status.get("reason", "").replace("’", "'").rstrip(".")
+        if (
+            status.get("status") != "LOGIN_REQUIRED"
+            or reason != "Sign in to confirm you're not a bot"
+        ):
+            raise engine.DownloadError(UNAVAILABLE)
+    details = player.get("videoDetails", {})
+    if (
+        details.get("videoId", match[1]) != match[1]
+        or details.get("isCrawlable") is False
+    ):
+        raise engine.DownloadError(UNAVAILABLE)
+    if data["currentVideoEndpoint"]["watchEndpoint"]["videoId"] != match[1]:
+        raise engine.DownloadError(UNAVAILABLE)
+    rows = data["contents"]["twoColumnWatchNextResults"]["results"]["results"][
+        "contents"
+    ]
+    primary = [
+        row["videoPrimaryInfoRenderer"]
+        for row in rows
+        if "videoPrimaryInfoRenderer" in row
+    ]
+    secondary = [
+        row["videoSecondaryInfoRenderer"]
+        for row in rows
+        if "videoSecondaryInfoRenderer" in row
+    ]
+    if len(primary) != 1 or len(secondary) != 1:
+        raise engine.DownloadError(UNAVAILABLE)
+    channel = secondary[0]["owner"]["videoOwnerRenderer"]
+    if restricted(primary[0]) or restricted(secondary[0], channel):
+        raise engine.DownloadError(UNAVAILABLE)
+    title = "".join(run["text"] for run in primary[0]["title"]["runs"])
+    views = primary[0]["viewCount"]["videoViewCountRenderer"]["originalViewCount"]
+    owner = channel["navigationEndpoint"]["browseEndpoint"]["browseId"]
+    if (
+        not title.strip()
+        or not isinstance(views, str)
+        or not re.fullmatch(r"[0-9]+", views)
+        or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", owner)
+    ):
+        raise engine.DownloadError(UNAVAILABLE)
+    return {"type": "video", "title": title}
 
 
 def _tracks(info):
@@ -88,7 +217,12 @@ def _tracks(info):
 
 
 def _retrieve(url, cwd, update, cancel):
-    embed = _metadata("https://www.youtube.com/oembed", url, cancel)
+    try:
+        embed = _metadata("https://www.youtube.com/oembed", url, cancel)
+    except _HTTPStatus as exc:
+        if exc.status != 401:
+            raise
+        embed = _watch_metadata(url, cancel)
     if embed.get("type") != "video" or not embed.get("title"):
         raise engine.DownloadError(UNAVAILABLE)
     info = _metadata(BASE + "/api/Fetch/GetPlayback", url, cancel)
