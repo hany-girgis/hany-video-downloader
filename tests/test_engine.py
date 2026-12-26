@@ -182,3 +182,26 @@ def test_cancel_terminates_child_processes(tmp_path):
     assert cancel.is_set()
     time.sleep(2.2)
     assert not sentinel.exists()
+
+
+@pytest.mark.parametrize("online,extra", [(True, 0), (True, 1), (False, 1)])
+def test_combined_size_and_downloader_limit(tmp_path, monkeypatch, online, extra):
+    if online:
+        monkeypatch.setenv("VIDEO_PROXY", "http://proxy.invalid")
+    else:
+        monkeypatch.delenv("VIDEO_PROXY", raising=False)
+    tracks = [{"filesize": 1024**3 - 42}, {"filesize": 42 + extra}]
+    calls = fake_download(
+        monkeypatch, metadata=PUBLIC_VIDEO | {"requested_formats": tracks}
+    )
+    if online and extra:
+        with pytest.raises(engine.DownloadError, match="1 GB"):
+            engine._inspect("https://youtu.be/clip123", tmp_path, threading.Event())
+    else:
+        engine._inspect("https://youtu.be/clip123", tmp_path, threading.Event())
+    args = calls[0]
+    if online:
+        assert args[args.index("--max-filesize") + 1] == "1073741824"
+        assert "1 GB" in str(engine._yt_error(["larger than max-filesize"]))
+    else:
+        assert "--max-filesize" not in args

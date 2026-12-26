@@ -14,6 +14,11 @@ from threading import Event, Thread
 from catalog import KEYS as _EXTRACTORS
 from catalog import NAMES
 
+ONLINE_FILE_LIMIT = 1024**3
+ONLINE_SIZE_ERROR = "This video exceeds the online limit of 1 GB."
+# Audio and video can coexist with their merged output and sidecar files.
+ONLINE_WORKSPACE = 2 * ONLINE_FILE_LIMIT + 128 * 1024**2
+
 
 class DownloadError(Exception):
     pass
@@ -160,7 +165,7 @@ def _run(command, cwd, cancel, consume):
                         size += path.stat().st_size
                     except FileNotFoundError:
                         continue
-                if size > 550 * 1024**2:
+                if size > ONLINE_WORKSPACE:
                     raise DownloadError("Video exceeds the server storage limit.")
             try:
                 line = lines.get(timeout=0.1)
@@ -223,7 +228,7 @@ def _yt_dlp():
         "--proxy",
         os.getenv("VIDEO_PROXY", ""),
         *(
-            ["--max-filesize", "250M", "--limit-rate", "6M"]
+            ["--max-filesize", str(ONLINE_FILE_LIMIT), "--limit-rate", "6M"]
             if os.getenv("VIDEO_PROXY")
             else []
         ),
@@ -258,7 +263,7 @@ def _yt_error(lines):
     if "no module named yt_dlp" in message:
         return DownloadError("yt-dlp is missing from this installation.")
     if "max-filesize" in message or "larger than" in message:
-        return DownloadError("This video exceeds the online limit of 250 MB.")
+        return DownloadError(ONLINE_SIZE_ERROR)
     if "drm" in message:
         return DownloadError("DRM-protected videos are unsupported.")
     if (
@@ -348,9 +353,9 @@ def _inspect(url, cwd, cancel):
         raise DownloadError("Unsupported video transport.")
     if (
         os.getenv("VIDEO_PROXY")
-        and sum(i.get("filesize") or 0 for i in selected) > 250 * 1024**2
+        and sum(i.get("filesize") or 0 for i in selected) > ONLINE_FILE_LIMIT
     ):
-        raise DownloadError("This video exceeds the online limit of 250 MB.")
+        raise DownloadError(ONLINE_SIZE_ERROR)
     return info, selected
 
 
@@ -528,6 +533,8 @@ def _decoded_length(media, cwd, cancel, stream, track):
 
 
 def _verify(media, cwd, cancel, expect_audio, expected_duration=None):
+    if os.getenv("VIDEO_PROXY") and media.stat().st_size > ONLINE_FILE_LIMIT:
+        raise DownloadError(ONLINE_SIZE_ERROR)
     lines = []
     command = [
         "ffprobe",

@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -136,6 +137,80 @@ def test_unexpected_errors_are_private(tmp_path):
     c = client(tmp_path, Mock(side_effect=RuntimeError("sensitive.example")))
     assert post(c, "download", urls=[URL]).status_code == 202
     assert "sensitive" not in wait(c, "error")["error"]
+
+
+@pytest.mark.parametrize(
+    "online,size,state",
+    [
+        (True, 1024**3, "done"),
+        (True, 1024**3 + 1, "error"),
+        (False, 1024**3 + 1, "done"),
+    ],
+)
+def test_final_file_size_boundary(tmp_path, monkeypatch, online, size, state):
+    import queue_store
+
+    monkeypatch.setattr(
+        queue_store.shutil, "disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3)
+    )
+
+    def work(url, directory, update, cancel):
+        saved = write_video(url, directory, update, cancel)
+        # Exercise queue admission and the final size check without a GiB allocation.
+        return SimpleNamespace(
+            name=saved.name, stat=lambda: SimpleNamespace(st_size=size)
+        )
+
+    c = client(tmp_path, work, online=online)
+    worker = c.application.extensions["videodrop"]
+    try:
+        assert post(c, "download", urls=[URL]).status_code == 202
+        job = wait(c, state)
+        if state == "done":
+            assert worker.jobs[job["id"]]["size"] == size
+            assert len(list((tmp_path / "dest").rglob("*.mp4"))) == 1
+            if online:
+                with c.get("/api/file/" + job["id"]) as resp:
+                    assert resp.status_code == 200 and resp.data == b"test"
+        else:
+            assert "1 GB" in job["error"]
+            assert c.get("/api/file/" + job["id"]).status_code == 404
+            assert not (tmp_path / "dest" / job["id"]).exists()
+    finally:
+        worker.shutdown()
+
+
+def test_online_file_expires_at_exactly_one_hour(tmp_path, monkeypatch):
+    import queue_store
+
+    now = [time.time()]
+    monkeypatch.setattr(queue_store.time, "time", lambda: now[0])
+    monkeypatch.setattr(
+        queue_store.shutil, "disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3)
+    )
+    c = client(tmp_path, write_video, online=True)
+    worker = c.application.extensions["videodrop"]
+    try:
+        assert post(c, "download", urls=[URL]).status_code == 202
+        job = wait(c, "done")
+        stored = worker.jobs[job["id"]]
+        assert stored["expires"] == stored["ended"] + 3600
+        route = "/api/file/" + job["id"]
+        folder = tmp_path / "dest" / job["id"]
+
+        now[0] = stored["ended"] + 3599.999
+        worker.expire(now[0])
+        assert folder.exists() and stored["state"] == "done"
+        with c.get(route) as resp:
+            assert resp.status_code == 200 and resp.data == b"test"
+
+        now[0] = stored["ended"] + 3600
+        assert c.get(route).status_code == 404
+        worker.expire(now[0])
+        assert not folder.exists()
+        assert stored["state"] == "expired" and stored["size"] == 0
+    finally:
+        worker.shutdown()
 
 
 def test_expiry_retries_after_filesystem_failure(tmp_path, monkeypatch):

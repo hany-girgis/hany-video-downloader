@@ -15,8 +15,8 @@ from catalog import identify, resolve
 
 ACTIVE = {"checking", "downloading", "merging", "cancelling"}
 PENDING = ACTIVE | {"queued"}
-LIMIT = 250 * 1024**2
-TOTAL = 2 * 1024**3
+TOTAL = 8 * 1024**3
+DISK_FLOOR = 4 * 1024**3
 
 
 class Busy(Exception):
@@ -128,7 +128,7 @@ class Downloads:
     def finish(self, job, state, error=""):
         job.update(state=state, error=error, speed="", url="", ended=time.time())
         if self.online:
-            job["expires"] = time.time() + 3600
+            job["expires"] = job["ended"] + 3600
         self.save(job)
 
     def status(self, owner):
@@ -226,13 +226,14 @@ class Downloads:
                 break
             if job["state"] != "queued":
                 continue
-            if self.online and (
-                sum(j.get("size", 0) for j in self.jobs.values())
-                + (1 + len(self.live)) * 600 * 1024**2
-                > TOTAL
-                or shutil.disk_usage(self.folder).free < 4 * 1024**3
-            ):
-                break
+            if self.online:
+                reserved = (1 + len(self.live)) * engine.ONLINE_WORKSPACE
+                stored = sum(j.get("size", 0) for j in self.jobs.values())
+                if (
+                    stored + reserved > TOTAL
+                    or shutil.disk_usage(self.folder).free < DISK_FLOOR + reserved
+                ):
+                    break
             event = threading.Event()
             job.update(state="checking")
             self.save(job)
@@ -263,10 +264,8 @@ class Downloads:
             folder.mkdir(parents=True, exist_ok=True)
             saved = self.download(url, folder, update, event)
             size = saved.stat().st_size
-            if self.online and size > LIMIT:
-                raise engine.DownloadError(
-                    "This video exceeds the online limit of 250 MB."
-                )
+            if self.online and size > engine.ONLINE_FILE_LIMIT:
+                raise engine.DownloadError(engine.ONLINE_SIZE_ERROR)
             with self.lock:
                 job.update(filename=saved.name, progress=100, size=size)
             state = "done"
@@ -332,7 +331,7 @@ class Downloads:
                             shutil.rmtree(folder)
                     except OSError:
                         if j["state"] != "done" and not j.get("size"):
-                            j.update(size=600 * 1024**2)
+                            j.update(size=engine.ONLINE_WORKSPACE)
                             self.save(j)
                         continue
                     if j["state"] == "done":
