@@ -118,9 +118,12 @@ def _watch_metadata(url, cancel):
                     item if key != "isFamilySafe" else item is False
                 ):
                     return True
-                if key in {"badge", "badges"} and item:
-                    if value is not channel or not verified_only(item):
-                        return True
+                if (
+                    key in {"badge", "badges"}
+                    and item
+                    and (value is not channel or not verified_only(item))
+                ):
+                    return True
                 if (
                     key in {"liveBroadcastDetails", "drmFamilies", "licenseInfos"}
                     and item
