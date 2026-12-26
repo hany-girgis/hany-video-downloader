@@ -1,0 +1,58 @@
+name: videodrop
+x-restricted: &restricted
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  user: "65532:65532"
+  logging:
+    driver: json-file
+    options: {max-size: "2m", max-file: "2"}
+services:
+  app:
+    <<: *restricted
+    build: .
+    image: videodrop-web:local
+    mem_limit: 1280m
+    memswap_limit: 1280m
+    cpus: 1.0
+    cpu_shares: 128
+    pids_limit: 160
+    networks: [private]
+    environment:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Provide the external origin}
+      VIDEO_PROXY: http://exit-only:3128
+      HOME: /tmp
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    volumes: ["data:/data"]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    ulimits:
+      fsize: 314572800
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8764),2).close()"]
+      interval: 45s
+      timeout: 8s
+      retries: 3
+  gateway:
+    <<: *restricted
+    image: python:3.12-slim-bookworm
+    cpus: 0.25
+    cpu_shares: 128
+    mem_limit: 96m
+    memswap_limit: 96m
+    pids_limit: 48
+    networks:
+      private:
+        aliases: [exit-only]
+      uplink: {}
+    command: ["python", "-B", "/gateway.py"]
+    ports: ["127.0.0.1:18764:8080"]
+    volumes: ["./gateway.py:/gateway.py:ro"]
+    depends_on: [app]
+networks:
+  private:
+    internal: true
+  uplink: {}
+volumes:
+  data:
