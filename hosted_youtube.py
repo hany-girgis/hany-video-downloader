@@ -11,6 +11,7 @@ import engine
 
 BASE = "https://app.argonfetch.dev"
 LIMIT = 250 * 1024**2
+CHUNK_BYTES = 1024**2
 UNAVAILABLE = "Could not retrieve this public YouTube video. Please try again later."
 SLOTS = BoundedSemaphore(1)
 
@@ -21,8 +22,12 @@ class _HTTPStatus(engine.DownloadError):
         self.status = status
 
 
-def _read(endpoint, cancel, kind, params=None):
+def _read(endpoint, cancel, kind, params=None, *, span=None):
     engine._check_cancel(cancel)
+    headers = {"Accept-Encoding": "identity", "Accept-Language": "en-US"}
+    if span is not None:
+        start, end, size = span
+        headers["Range"] = f"bytes={start}-{end}"
     with requests.Session() as session:
         session.trust_env = False
         session.proxies = {"https": os.environ["VIDEO_PROXY"]}
@@ -31,14 +36,20 @@ def _read(endpoint, cancel, kind, params=None):
             params=params,
             stream=True,
             allow_redirects=False,
-            headers={"Accept-Encoding": "identity", "Accept-Language": "en-US"},
+            headers=headers,
             timeout=(6, 25),
         ) as res:
             content = (
                 res.headers.get("Content-Type", "").partition(";")[0].strip().lower()
             )
-            if res.status_code != 200:
+            if res.status_code != (200 if span is None else 206):
                 raise _HTTPStatus(res.status_code)
+            if span is not None and (
+                res.headers.get("Content-Range") != f"bytes {start}-{end}/{size}"
+                or res.headers.get("Content-Length", str(end - start + 1))
+                != str(end - start + 1)
+            ):
+                raise engine.DownloadError(UNAVAILABLE)
             if (
                 content != kind
                 or res.headers.get("Content-Encoding", "identity") != "identity"
@@ -216,6 +227,40 @@ def _tracks(info):
     return video, audio, total
 
 
+def _track_chunks(endpoint, cancel, kind, size):
+    """Keep the same media key and only publish a range after verifying it."""
+    for start in range(0, size, CHUNK_BYTES):
+        end = min(size, start + CHUNK_BYTES) - 1
+        expected = end - start + 1
+        for attempt in range(3):
+            data = bytearray()
+            try:
+                for block in _read(endpoint, cancel, kind, span=(start, end, size)):
+                    if len(data) + len(block) > expected:
+                        raise engine.DownloadError(UNAVAILABLE)
+                    data.extend(block)
+                if len(data) == expected:
+                    engine._check_cancel(cancel)
+                    yield bytes(data)
+                    break
+            except _HTTPStatus as exc:
+                if exc.status not in (408, 500, 502, 503, 504):
+                    raise
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ):
+                pass
+            engine._check_cancel(cancel)
+            if attempt == 2:
+                raise engine.DownloadError(
+                    "The YouTube transfer stopped before the file was complete. Please try again later."
+                )
+            if cancel.wait(1.0 * (3**attempt)):
+                engine._check_cancel(cancel)
+
+
 def _retrieve(url, cwd, update, cancel):
     try:
         embed = _metadata("https://www.youtube.com/oembed", url, cancel)
@@ -240,7 +285,9 @@ def _retrieve(url, cwd, update, cancel):
     for kind, track in (("video", video), ("audio", audio)):
         endpoint = BASE + "/api/Stream/Media/" + track["key"]
         with (cwd / (kind + ".mp4")).open("xb") as output:
-            for block in _read(endpoint, cancel, kind + "/mp4"):
+            for block in _track_chunks(
+                endpoint, cancel, kind + "/mp4", track["fileSizeBytes"]
+            ):
                 if output.tell() + len(block) > track["fileSizeBytes"]:
                     raise engine.DownloadError(UNAVAILABLE)
                 output.write(block)
