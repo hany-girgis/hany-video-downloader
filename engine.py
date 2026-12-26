@@ -452,7 +452,18 @@ def _transfer(cwd, info, selected, update, cancel):
     return media
 
 
-def _decoded_length(media, cwd, cancel, stream):
+def _gap_threshold(track):
+    # A low or variable cadence can legitimately leave a long interval
+    # between adjacent frames. Allow two intervals at the slower reported rate.
+    threshold = 0.35
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        numerator, _, denominator = str(track.get(key, "")).partition("/")
+        if numerator.isdigit() and denominator.isdigit() and int(numerator) > 0:
+            threshold = max(threshold, 2.1 * int(denominator) / int(numerator))
+    return threshold
+
+
+def _decoded_length(media, cwd, cancel, stream, track):
     # Read each track independently to EOF. A valid container can advertise
     # full length even when its last fragment or audio packets are missing.
     end = None
@@ -476,7 +487,7 @@ def _decoded_length(media, cwd, cancel, stream):
             "-filter_complex_threads",
             "1",
             "-filter_complex",
-            "[0:V:0]split[full][scan];[scan]select='gt(t-prev_t,0.35)',showinfo=checksum=0,nullsink",
+            f"[0:V:0]split[full][scan];[scan]select='gt(t-prev_t,{_gap_threshold(track):.6f})',showinfo=checksum=0,nullsink",
             "-map",
             "[full]",
             "-fps_mode",
@@ -525,7 +536,7 @@ def _verify(media, cwd, cancel, expect_audio, expected_duration=None):
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height,duration:stream_disposition=attached_pic:format=duration",
+        "stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic:format=duration",
         "-of",
         "json",
         str(media),
@@ -554,7 +565,7 @@ def _verify(media, cwd, cancel, expect_audio, expected_duration=None):
             tracks.append((audio, "0:a:0"))
         lengths = []
         for track, selector in tracks:
-            length = _decoded_length(media, cwd, cancel, selector)
+            length = _decoded_length(media, cwd, cancel, selector, track)
             lengths.append(length)
             # Public metadata often rounds to whole seconds. Individual streams
             # and decoded timelines allow a tighter check for lost samples.

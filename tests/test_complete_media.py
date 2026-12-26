@@ -9,10 +9,16 @@ import engine
 
 
 @pytest.mark.parametrize(
-    "video,audio,expected,valid",
-    [(3, 3, 3, True), (3, 1, 3, False), (1, 3, 3, False), (1, 1, 3, False)],
+    "video,audio,expected,valid,rate",
+    [
+        (3, 3, 3, True, 25),
+        (5, 5, 5, True, 2),
+        (3, 1, 3, False, 25),
+        (1, 3, 3, False, 25),
+        (1, 1, 3, False, 25),
+    ],
 )
-def test_complete_streams(tmp_path, video, audio, expected, valid):
+def test_complete_streams(tmp_path, video, audio, expected, valid, rate):
     path = tmp_path / "media.mp4"
     subprocess.run(
         [
@@ -23,7 +29,7 @@ def test_complete_streams(tmp_path, video, audio, expected, valid):
             "-f",
             "lavfi",
             "-i",
-            f"testsrc2=size=128x96:rate=25:duration={video}",
+            f"testsrc2=size=128x96:rate={rate}:duration={video}",
             "-f",
             "lavfi",
             "-i",
