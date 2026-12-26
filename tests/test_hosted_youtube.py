@@ -138,7 +138,7 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
             return 1
         if "-progress" in cmd:
             short = problem == "short_both" or (
-                problem == "short_video" and "0:V:0" in cmd
+                problem == "short_video" and "[full]" in cmd
             )
             emit("out_time_us=50000000" if short else "out_time_us=89000000")
             emit("progress=end")

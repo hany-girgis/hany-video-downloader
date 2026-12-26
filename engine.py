@@ -457,19 +457,39 @@ def _decoded_length(media, cwd, cancel, stream):
     # full length even when its last fragment or audio packets are missing.
     end = None
     complete = False
+    gap = False
+    video = stream == "0:V:0"
 
     def progress(line):
-        nonlocal end, complete
+        nonlocal end, complete, gap
+        if "Parsed_showinfo_" in line and "pts_time:" in line:
+            gap = True
         if line.startswith("out_time_us=") and line[12:].isdigit():
             end = int(line[12:]) / 1_000_000
         if line == "progress=end":
             complete = True
 
+    # Count actual audio samples instead of trusting the final timestamp.
+    # For video, log only frames following a gap, without filling in frames.
+    filters = (
+        [
+            "-filter_complex_threads",
+            "1",
+            "-filter_complex",
+            "[0:V:0]split[full][scan];[scan]select='gt(t-prev_t,0.35)',showinfo=checksum=0,nullsink",
+            "-map",
+            "[full]",
+            "-fps_mode",
+            "passthrough",
+        ]
+        if video
+        else ["-map", stream, "-af", "asetpts=N/SR/TB"]
+    )
     command = [
         "ffmpeg",
         "-nostdin",
         "-v",
-        "error",
+        "info" if video else "error",
         "-xerror",
         "-err_detect",
         "explode",
@@ -481,8 +501,7 @@ def _decoded_length(media, cwd, cancel, stream):
         "file",
         "-i",
         str(media),
-        "-map",
-        stream,
+        *filters,
         "-progress",
         "pipe:1",
         "-nostats",
@@ -490,7 +509,7 @@ def _decoded_length(media, cwd, cancel, stream):
         "null",
         "-",
     ]
-    if _run(command, cwd, cancel, progress) or not complete or not end:
+    if _run(command, cwd, cancel, progress) or not complete or not end or gap:
         raise DownloadError(
             "Could not verify the entire video and audio. Please try again."
         )
