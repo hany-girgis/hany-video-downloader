@@ -3,6 +3,7 @@
 import json
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict, deque
@@ -15,8 +16,30 @@ from catalog import identify, resolve
 
 ACTIVE = {"checking", "downloading", "merging", "cancelling"}
 PENDING = ACTIVE | {"queued"}
-LIMIT = 250 * 1024**2
-TOTAL = 2 * 1024**3
+TOTAL = 8 * 1024**3
+DISK_FLOOR = 4 * 1024**3
+
+
+def _occupied(folder):
+    # The filesystem already deducted these blocks from free space. Never
+    # credit sparse holes, symlinks or the same inode twice during a rename.
+    seen = set()
+    used = 0
+    for path in folder.rglob("*"):
+        try:
+            entry = path.lstat()
+        except OSError:
+            continue
+        key = (entry.st_dev, entry.st_ino)
+        if stat.S_ISREG(entry.st_mode) and key not in seen:
+            seen.add(key)
+            allocated = getattr(entry, "st_blocks", None)
+            used += (
+                min(entry.st_size, allocated * 512)
+                if allocated is not None
+                else entry.st_size
+            )
+    return min(used, engine.ONLINE_WORKSPACE)
 
 
 class Busy(Exception):
@@ -128,7 +151,7 @@ class Downloads:
     def finish(self, job, state, error=""):
         job.update(state=state, error=error, speed="", url="", ended=time.time())
         if self.online:
-            job["expires"] = time.time() + 3600
+            job["expires"] = job["ended"] + 3600
         self.save(job)
 
     def status(self, owner):
@@ -226,13 +249,16 @@ class Downloads:
                 break
             if job["state"] != "queued":
                 continue
-            if self.online and (
-                sum(j.get("size", 0) for j in self.jobs.values())
-                + (1 + len(self.live)) * 600 * 1024**2
-                > TOTAL
-                or shutil.disk_usage(self.folder).free < 4 * 1024**3
-            ):
-                break
+            if self.online:
+                reserved = (1 + len(self.live)) * engine.ONLINE_WORKSPACE
+                stored = sum(j.get("size", 0) for j in self.jobs.values())
+                if stored + reserved > TOTAL:
+                    break
+                required = DISK_FLOOR + reserved
+                if shutil.disk_usage(self.folder).free < required:
+                    occupied = sum(_occupied(self.folder / key) for key in self.live)
+                    if shutil.disk_usage(self.folder).free < required - occupied:
+                        break
             event = threading.Event()
             job.update(state="checking")
             self.save(job)
@@ -263,10 +289,8 @@ class Downloads:
             folder.mkdir(parents=True, exist_ok=True)
             saved = self.download(url, folder, update, event)
             size = saved.stat().st_size
-            if self.online and size > LIMIT:
-                raise engine.DownloadError(
-                    "This video exceeds the online limit of 250 MB."
-                )
+            if self.online and size > engine.ONLINE_FILE_LIMIT:
+                raise engine.DownloadError(engine.ONLINE_SIZE_ERROR)
             with self.lock:
                 job.update(filename=saved.name, progress=100, size=size)
             state = "done"
@@ -332,7 +356,7 @@ class Downloads:
                             shutil.rmtree(folder)
                     except OSError:
                         if j["state"] != "done" and not j.get("size"):
-                            j.update(size=600 * 1024**2)
+                            j.update(size=engine.ONLINE_WORKSPACE)
                             self.save(j)
                         continue
                     if j["state"] == "done":

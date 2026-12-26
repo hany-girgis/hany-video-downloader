@@ -117,7 +117,7 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
             if problem == "key":
                 v["key"] = "../evil"
             if problem == "oversize":
-                v["fileSizeBytes"] = 300 * 1024**2
+                v["fileSizeBytes"] = 1024**3 + 1
             data = {
                 "video": [dict(v, height=360), v],
                 "audio": [] if problem == "no_audio" else [AUDIO],
@@ -209,6 +209,19 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
             assert len(calls) == 2
         if problem in {"key", "wrong_id", "oversize", "redirect", "live", "no_audio"}:
             assert len(calls) == 2
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_combined_hosted_tracks_size_boundary(extra):
+    video = dict(VIDEO, fileSizeBytes=1024**3 - 20 + extra)
+    audio = AUDIO.copy()
+    info = {"video": [video], "audio": [audio]}
+
+    if extra:
+        with pytest.raises(engine.DownloadError, match="1 GB"):
+            provider._tracks(info)
+    else:
+        assert provider._tracks(info) == (video, audio, 1024**3)
 
 
 def public_watch_data():

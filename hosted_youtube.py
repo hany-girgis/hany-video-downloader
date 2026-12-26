@@ -10,7 +10,6 @@ import requests
 import engine
 
 BASE = "https://app.argonfetch.dev"
-LIMIT = 250 * 1024**2
 CHUNK_BYTES = 1024**2
 UNAVAILABLE = "Could not retrieve this public YouTube video. Please try again later."
 SLOTS = BoundedSemaphore(1)
@@ -222,8 +221,8 @@ def _tracks(info):
         videos, key=lambda v: (v["height"], v.get("fps") or 0, v["fileSizeBytes"])
     )
     total = video["fileSizeBytes"] + audio["fileSizeBytes"]
-    if total > LIMIT:
-        raise engine.DownloadError("This video exceeds the online limit of 250 MB.")
+    if total > engine.ONLINE_FILE_LIMIT:
+        raise engine.DownloadError(engine.ONLINE_SIZE_ERROR)
     return video, audio, total
 
 
