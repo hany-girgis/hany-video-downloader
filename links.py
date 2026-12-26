@@ -266,6 +266,8 @@ def _google_target(url, location, path):
 
 
 def _expand_google(url, fetch, fetch_page):
+    from catalog import identify
+
     bridge, query = _google_target(url, fetch(url), "/share.google")
     if query != {"q": [url.removeprefix(GOOGLE_SHARE)]}:
         raise ValueError(BAD_SHARE)
@@ -283,7 +285,7 @@ def _expand_google(url, fetch, fetch_page):
     for candidate in parser.urls:
         if not candidate or not candidate.startswith(("https://", "http://")):
             raise ValueError(BAD_SHARE)
-        normalized = normalize(candidate)
+        normalized, _ = identify(candidate)
         if _short_platform(normalized) or normalized.startswith(GOOGLE_SHARE):
             raise ValueError(BAD_SHARE)
         videos.add(normalized)

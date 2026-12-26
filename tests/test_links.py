@@ -204,6 +204,18 @@ def google_fetch():
     return steps.__getitem__
 
 
+@pytest.mark.parametrize(
+    "video",
+    [
+        "https://www.reddit.com/r/test/comments/abcde/test/",
+        "https://www.twitch.tv/videos/123456789",
+    ],
+)
+def test_google_resolves_catalog_video(google_fetch, video):
+    html = f'<div data-vurl="{video}"></div>'
+    assert expand(GOOGLE_SHORT, fetch=google_fetch, fetch_page=lambda _: html) == video
+
+
 def test_google_resolves_explicit_video_marker(google_fetch):
     def page(url):
         assert url == GOOGLE_SEARCH
@@ -225,6 +237,7 @@ def test_google_resolves_explicit_video_marker(google_fetch):
         f'<div data-vurl="{YT}"></div><div data-vurl="{FB}"></div>',
         '<div data-vurl="https://example.com/video"></div>',
         '<div data-vurl="https://vm.tiktok.com/ZM123abc/"></div>',
+        f'<div data-vurl="{GOOGLE_SHORT}"></div>',
         '<div data-vurl="//www.youtube.com/watch?v=RKDu0B24pS0"></div>',
     ],
 )
