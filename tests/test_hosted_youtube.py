@@ -66,6 +66,7 @@ class Reply:
     [
         "none",
         "embed_disabled",
+        "verified_channel",
         "redirect",
         "key",
         "truncated",
@@ -97,11 +98,18 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
         calls.append(url)
         if url == "https://www.youtube.com/oembed":
             resp = Reply(b'{"type":"video","title":"Mars"}', "application/json")
-            if problem in {"private", "embed_disabled"}:
+            if problem in {"private", "embed_disabled", "verified_channel"}:
                 resp.status_code = 401
             return resp
         if url == URL:
-            data = public_watch_data() if problem == "embed_disabled" else {}
+            data = public_watch_data() if problem != "private" else {}
+            if problem == "verified_channel":
+                rows = data["contents"]["twoColumnWatchNextResults"]["results"][
+                    "results"
+                ]["contents"]
+                rows[1]["videoSecondaryInfoRenderer"]["owner"]["videoOwnerRenderer"][
+                    "badges"
+                ] = [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_VERIFIED"}}]
             return Reply(watch_html(data), "text/html")
         if url == provider.BASE + "/api/Fetch/GetPlayback":
             assert kw["params"] == {"url": URL}
@@ -181,10 +189,10 @@ def test_hosted_tracks(monkeypatch, tmp_path, problem):
     def download():
         return engine.download(URL, tmp_path, lambda **x: updates.append(x), cancel)
 
-    if problem in {"none", "embed_disabled"}:
+    if problem in {"none", "embed_disabled", "verified_channel"}:
         assert download().name == "Mars.mp4"
         assert updates[-1]["quality"] == "1080p"
-        assert len(calls) == (5 if problem == "embed_disabled" else 4)
+        assert len(calls) == (4 if problem == "none" else 5)
     else:
         with pytest.raises(
             engine.Cancelled if problem == "cancel" else engine.DownloadError
@@ -261,6 +269,7 @@ def watch_html(data):
         "unavailable",
         "malformed",
         "badge",
+        "mixed_badges",
         "live",
         "private",
         "unlisted",
@@ -284,6 +293,13 @@ def test_watch_verification_fails_closed(monkeypatch, tmp_path, problem):
         rows.pop()
     if problem == "badge":
         rows[0]["videoPrimaryInfoRenderer"]["badges"] = [{"label": "Members only"}]
+    if problem == "mixed_badges":
+        rows[1]["videoSecondaryInfoRenderer"]["owner"]["videoOwnerRenderer"][
+            "badges"
+        ] = [
+            {"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_VERIFIED"}},
+            {"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_MEMBERS_ONLY"}},
+        ]
     for name, flag in {
         "live": "isLive",
         "private": "isPrivate",

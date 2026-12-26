@@ -102,29 +102,34 @@ def _watch_metadata(url, cancel):
         "isFamilySafe",
     }
 
-    def restricted(value):
+    def verified_only(badges):
+        items = badges if isinstance(badges, list) else [badges]
+        return all(
+            isinstance(badge, dict)
+            and badge.get("metadataBadgeRenderer", {}).get("style")
+            in {"BADGE_STYLE_TYPE_VERIFIED", "BADGE_STYLE_TYPE_VERIFIED_ARTIST"}
+            for badge in items
+        )
+
+    def restricted(value, channel=None):
         if isinstance(value, dict):
             for key, item in value.items():
                 if key in forbidden and (
                     item if key != "isFamilySafe" else item is False
                 ):
                     return True
+                if key in {"badge", "badges"} and item:
+                    if value is not channel or not verified_only(item):
+                        return True
                 if (
-                    key
-                    in {
-                        "badge",
-                        "badges",
-                        "liveBroadcastDetails",
-                        "drmFamilies",
-                        "licenseInfos",
-                    }
+                    key in {"liveBroadcastDetails", "drmFamilies", "licenseInfos"}
                     and item
                 ):
                     return True
-                if restricted(item):
+                if restricted(item, channel):
                     return True
         elif isinstance(value, list):
-            return any(restricted(item) for item in value)
+            return any(restricted(item, channel) for item in value)
         return False
 
     if restricted(
@@ -162,13 +167,12 @@ def _watch_metadata(url, cancel):
     ]
     if len(primary) != 1 or len(secondary) != 1:
         raise engine.DownloadError(UNAVAILABLE)
-    if restricted(primary[0]) or restricted(secondary[0]):
+    channel = secondary[0]["owner"]["videoOwnerRenderer"]
+    if restricted(primary[0]) or restricted(secondary[0], channel):
         raise engine.DownloadError(UNAVAILABLE)
     title = "".join(run["text"] for run in primary[0]["title"]["runs"])
     views = primary[0]["viewCount"]["videoViewCountRenderer"]["originalViewCount"]
-    owner = secondary[0]["owner"]["videoOwnerRenderer"]["navigationEndpoint"][
-        "browseEndpoint"
-    ]["browseId"]
+    owner = channel["navigationEndpoint"]["browseEndpoint"]["browseId"]
     if (
         not title.strip()
         or not isinstance(views, str)
